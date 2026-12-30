@@ -1,0 +1,291 @@
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,4 +1,5 @@
++mod access_policy;
+ mod rendezvous_server;
+ pub use rendezvous_server::*;
+ pub mod common;
+ mod database;
+--- a/src/rendezvous_server.rs
++++ b/src/rendezvous_server.rs
+@@ -1,5 +1,6 @@
+ use crate::common::*;
++use crate::access_policy;
+ use crate::peer::*;
+ use hbb_common::{
+     allow_err, bail,
+     bytes::{Bytes, BytesMut},
+@@ -99,8 +100,9 @@
+ 
+ impl RendezvousServer {
+     #[tokio::main(flavor = "multi_thread")]
+     pub async fn start(port: i32, serial: i32, key: &str, rmem: usize) -> ResultType<()> {
++        access_policy::initialize()?;
+         let (key, sk) = Self::get_server_sk(key);
+         let nat_port = port - 1;
+         let ws_port = port + 2;
+         let pm = PeerMap::new().await?;
+@@ -323,8 +325,18 @@
+     ) -> ResultType<()> {
+         if let Ok(msg_in) = RendezvousMessage::parse_from_bytes(bytes) {
+             match msg_in.union {
+                 Some(rendezvous_message::Union::RegisterPeer(rp)) => {
++                    // Answer the built-in loopback health probe without registering an ID.
++                    if rp.id == "(:test_hbbs:)" && try_into_v4(addr).ip().is_loopback() {
++                        let mut reply = RendezvousMessage::new();
++                        reply.set_register_peer_response(RegisterPeerResponse::new());
++                        socket.send(&reply, addr).await?;
++                        return Ok(());
++                    }
++                    if !access_policy::check(&rp.id, "register") {
++                        return Ok(());
++                    }
+                     // B registered
+                     if !rp.id.is_empty() {
+                         log::trace!("New peer registered: {:?} {:?}", &rp.id, &addr);
+                         self.update_addr(rp.id, addr, socket).await?;
+@@ -343,8 +355,12 @@
+                     if rk.uuid.is_empty() || rk.pk.is_empty() {
+                         return Ok(());
+                     }
+                     let id = rk.id;
++                    if !access_policy::check(&id, "register") {
++                        // Do not return UUID_MISMATCH: clients can change their ID on that error.
++                        return send_rk_res(socket, addr, register_pk_response::Result::SERVER_ERROR).await;
++                    }
+                     let ip = addr.ip().to_string();
+                     if id.len() < 6 {
+                         return send_rk_res(socket, addr, UUID_MISMATCH).await;
+                     } else if !self.check_ip_blocker(&ip, &id).await {
+@@ -490,8 +506,11 @@
+                     allow_err!(self.handle_tcp_punch_hole_request(addr, ph, key, ws).await);
+                     return true;
+                 }
+                 Some(rendezvous_message::Union::RequestRelay(mut rf)) => {
++                    if !access_policy::check(&rf.id, "relay-target") {
++                        return false;
++                    }
+                     // there maybe several attempt, so sink can be none
+                     if let Some(sink) = sink.take() {
+                         self.tcp_punch.lock().await.insert(try_into_v4(addr), sink);
+                     }
+@@ -507,8 +526,11 @@
+                 Some(rendezvous_message::Union::RelayResponse(mut rr)) => {
+                     let addr_b = AddrMangle::decode(&rr.socket_addr);
+                     rr.socket_addr = Default::default();
+                     let id = rr.id();
++                    if !id.is_empty() && !access_policy::check(id, "relay-response") {
++                        return false;
++                    }
+                     if !id.is_empty() {
+                         let pk = self.get_pk(&rr.version, id.to_owned()).await;
+                         rr.set_pk(pk);
+                     }
+@@ -610,8 +632,11 @@
+         phs: PunchHoleSent,
+         addr: SocketAddr,
+         socket: Option<&'a mut FramedSocket>,
+     ) -> ResultType<()> {
++        if !access_policy::check(&phs.id, "punch-response") {
++            return Ok(());
++        }
+         // punch hole sent from B, tell A that B is ready to be connected
+         let addr_a = AddrMangle::decode(&phs.socket_addr);
+         log::debug!(
+             "{} punch hole response to {:?} from {:?}",
+@@ -644,8 +669,11 @@
+         la: LocalAddr,
+         addr: SocketAddr,
+         socket: Option<&'a mut FramedSocket>,
+     ) -> ResultType<()> {
++        if !access_policy::check(&la.id, "local-response") {
++            return Ok(());
++        }
+         // relay local addrs of B to A
+         let addr_a = AddrMangle::decode(&la.socket_addr);
+         log::debug!(
+             "{} local addrs response to {:?} from {:?}",
+@@ -688,8 +716,16 @@
+             });
+             return Ok((msg_out, None));
+         }
+         let id = ph.id;
++        if !access_policy::check(&id, "connect-target") {
++            let mut denied = RendezvousMessage::new();
++            denied.set_punch_hole_response(PunchHoleResponse {
++                failure: punch_hole_response::Failure::ID_NOT_EXIST.into(),
++                ..Default::default()
++            });
++            return Ok((denied, None));
++        }
+         // punch hole request from A, relay to B,
+         // check if in same intranet first,
+         // fetch local addrs if in same intranet.
+         // because punch hole won't work if in the same intranet,
+@@ -788,8 +824,9 @@
+         peers: Vec<String>,
+     ) -> ResultType<()> {
+         let mut states = BytesMut::zeroed((peers.len() + 7) / 8);
+         for (i, peer_id) in peers.iter().enumerate() {
++            if !access_policy::is_allowed(peer_id) { continue; }
+             if let Some(peer) = self.pm.get_in_memory(peer_id).await {
+                 let elapsed = peer.read().await.last_reg_time.elapsed().as_millis() as i64;
+                 // bytes index from left to right
+                 let states_idx = i / 8;
+@@ -1193,9 +1230,9 @@
+     }
+ 
+     #[inline]
+     async fn get_pk(&mut self, version: &str, id: String) -> Bytes {
+-        if version.is_empty() || self.inner.sk.is_none() {
++        if !access_policy::is_allowed(&id) || version.is_empty() || self.inner.sk.is_none() {
+             Bytes::new()
+         } else {
+             match self.pm.get(&id).await {
+                 Some(peer) => {
+--- /dev/null
++++ b/src/access_policy.rs
+@@ -0,0 +1,143 @@
++//! RustDesk Panel: exact-ID registration and rendezvous admission policy.
++//! This is not authentication of the calling peer or a substitute for client security.
++use hbb_common::log;
++use once_cell::sync::Lazy;
++use std::{
++    collections::{HashMap, HashSet},
++    fs::{File, OpenOptions},
++    io::{self, Read, Write},
++    path::PathBuf,
++    sync::Mutex,
++    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
++};
++
++const MAX_FILE: u64 = 1_048_576;
++const MAX_LOG: u64 = 2_097_152;
++const REFRESH: Duration = Duration::from_secs(1);
++
++struct Policy {
++    checked: Option<Instant>,
++    rules: HashMap<String, bool>,
++    valid: bool,
++}
++
++static POLICY: Lazy<Mutex<Policy>> = Lazy::new(|| Mutex::new(Policy {
++    checked: None,
++    rules: HashMap::new(),
++    valid: false,
++}));
++
++struct DeniedWindow {
++    since: Instant,
++    seen: HashSet<(String, &'static str)>,
++}
++
++static DENIED: Lazy<Mutex<DeniedWindow>> = Lazy::new(|| Mutex::new(DeniedWindow {
++    since: Instant::now(),
++    seen: HashSet::new(),
++}));
++
++fn policy_path() -> PathBuf {
++    std::env::var_os("RD_PANEL_ACCESS_FILE")
++        .map(PathBuf::from)
++        .unwrap_or_else(|| PathBuf::from("/var/lib/rustdesk-panel/access.json"))
++}
++
++fn log_path() -> PathBuf {
++    std::env::var_os("RD_PANEL_DENIED_LOG")
++        .map(PathBuf::from)
++        .unwrap_or_else(|| PathBuf::from("/var/log/rustdesk-panel-denied.log"))
++}
++
++fn read_rules() -> io::Result<HashMap<String, bool>> {
++    let mut bytes = Vec::new();
++    File::open(policy_path())?.take(MAX_FILE + 1).read_to_end(&mut bytes)?;
++    if bytes.len() as u64 > MAX_FILE {
++        return Err(io::Error::new(io::ErrorKind::InvalidData, "access file too large"));
++    }
++    parse_rules(&bytes)
++}
++
++fn parse_rules(bytes: &[u8]) -> io::Result<HashMap<String, bool>> {
++    serde_json::from_slice(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
++}
++
++fn allowed(rules: &HashMap<String, bool>, id: &str) -> bool {
++    rules.get(id) == Some(&true)
++}
++
++/// Stop startup if policy cannot be read. An invalid runtime update fails closed.
++pub(crate) fn initialize() -> io::Result<()> {
++    let rules = read_rules()?;
++    let mut policy = POLICY.lock().unwrap_or_else(|e| e.into_inner());
++    log::info!("rustdesk-panel-allowlist-v1: {} explicit ID rules", rules.len());
++    policy.rules = rules;
++    policy.valid = true;
++    policy.checked = Some(Instant::now());
++    Ok(())
++}
++
++pub(crate) fn is_allowed(id: &str) -> bool {
++    let mut policy = POLICY.lock().unwrap_or_else(|e| e.into_inner());
++    if policy.checked.map_or(true, |t| t.elapsed() >= REFRESH) {
++        policy.checked = Some(Instant::now());
++        match read_rules() {
++            Ok(rules) => {
++                if !policy.valid { log::info!("Panel allowlist recovered"); }
++                policy.rules = rules;
++                policy.valid = true;
++            }
++            Err(error) => {
++                if policy.valid { log::error!("Panel allowlist unavailable; denying IDs: {}", error); }
++                policy.rules.clear();
++                policy.valid = false;
++            }
++        }
++    }
++    policy.valid && allowed(&policy.rules, id)
++}
++
++/// Bounded, deduplicated JSONL audit log. Never write into a panel-owned directory as root.
++pub(crate) fn check(id: &str, action: &'static str) -> bool {
++    if is_allowed(id) { return true; }
++    let mut denied = DENIED.lock().unwrap_or_else(|e| e.into_inner());
++    if denied.since.elapsed() >= Duration::from_secs(60) {
++        denied.since = Instant::now();
++        denied.seen.clear();
++    }
++    let safe_id: String = id.chars().take(100).collect();
++    if denied.seen.len() < 60 && denied.seen.insert((safe_id.clone(), action)) {
++        if let Ok(mut file) = OpenOptions::new().append(true).open(log_path()) {
++            if file.metadata().map_or(false, |m| m.len() < MAX_LOG) {
++                let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
++                let mut line = serde_json::json!({"ts": stamp, "id": safe_id, "action": action}).to_string();
++                line.push('\n');
++                let _ = file.write_all(line.as_bytes());
++            }
++        }
++    }
++    false
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn whitelist_is_exact_and_default_deny() {
++        let p = parse_rules(br#"{"123456789":true,"987654321":false,"Desk-A":true}"#).unwrap();
++        assert!(allowed(&p,"123456789"));
++        assert!(allowed(&p,"Desk-A"));
++        assert!(!allowed(&p,"desk-a"));
++        assert!(!allowed(&p,"987654321"));
++        assert!(!allowed(&p,"unknown"));
++        assert!(!allowed(&p,""));
++    }
++
++    #[test]
++    fn invalid_or_empty_policy_never_grants_access() {
++        assert!(parse_rules(b"not json").is_err());
++        assert!(parse_rules(br#"{"123456":1}"#).is_err());
++        assert!(!allowed(&parse_rules(b"{}").unwrap(),"123456"));
++    }
++}
